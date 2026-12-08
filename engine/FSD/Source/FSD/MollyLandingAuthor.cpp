@@ -1,4 +1,4 @@
-// Cook a host-side Blueprint that opens stock Molly's resource bank at the unloading target.
+// Cook a host-side Blueprint that opens stock Molly's resource bank and trays at the unloading target.
 #include "MollyLandingAuthor.h"
 #include "StockMolly.h"
 
@@ -24,6 +24,7 @@
 #include "Misc/PackageName.h"
 #include "Misc/Parse.h"
 #include "Modules/ModuleManager.h"
+#include "Net/NetPushModelHelpers.h"
 
 IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, FSD, "FSD");
 
@@ -34,6 +35,10 @@ constexpr TCHAR InitPath[] = TEXT("/Game/MollyReadyOnLanding/InitCave");
 // Editor stubs reproduce stock object paths so the graph binds to the game's classes.
 constexpr TCHAR PodBasePath[] = TEXT("/Game/LevelElements/Droppod/BP_DropPod_Base");
 constexpr TCHAR LandingPodPath[] = TEXT("/Game/LevelElements/Droppod/BP_DropPod_Landing");
+constexpr TCHAR DonkeyPath[] = TEXT("/Game/GameElements/Donkey/BP_Donkey");
+// The stock robot owns the replicated tray state and its animation callback.
+constexpr TCHAR TrayState[] = TEXT("IsTrayOpen");
+constexpr TCHAR TrayNotify[] = TEXT("OnRep_IsTrayOpen");
 // Sample Molly's position and the stock handoff state every 50 ms.
 constexpr TCHAR PollSeconds[] = TEXT("0.05");
 // Accept residual interpolation under two Unreal units (centimeters) at the stock target.
@@ -173,8 +178,35 @@ UEdGraphPin* OpenDeposit(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Molly)
     return Pin(Call(Graph, AActor::StaticClass(), TEXT("ForceNetUpdate"), Pin(Open, TEXT("then")), Molly), TEXT("then"));
 }
 
+// Open the stock trays once per state change and reuse the game's animation callback.
+void OpenTrays(UEdGraph* Graph, UEdGraphPin* Exec, UClass* DonkeyClass, UEdGraphPin* Molly)
+{
+    auto* AsDonkey = Node<UK2Node_DynamicCast>(Graph);
+    AsDonkey->TargetType = DonkeyClass;
+    AsDonkey->SetPurity(false);
+    AsDonkey->AllocateDefaultPins();
+    Wire(Exec, AsDonkey, TEXT("execute"));
+    check(GetDefault<UEdGraphSchema_K2>()->TryCreateConnection(Molly, AsDonkey->GetCastSourcePin()));
+    auto* Donkey = AsDonkey->GetCastResultPin();
+    auto* AlreadyOpen = Branch(Graph, AsDonkey->GetValidCastPin(), Read(Graph, TrayState, DonkeyClass, Donkey));
+    auto* SetTray = Node<UK2Node_VariableSet>(Graph);
+    SetTray->VariableReference.SetExternalMember(FName(TrayState), DonkeyClass);
+    SetTray->AllocateDefaultPins();
+    Wire(Pin(AlreadyOpen, TEXT("else")), SetTray, TEXT("execute"));
+    Wire(Donkey, SetTray, TEXT("self"));
+    Pin(SetTray, TrayState)->DefaultValue = TEXT("true");
+
+    // Resolve the actual game's replication index by name instead of baking the editor stub's index.
+    auto* Notify = Call(Graph, DonkeyClass, TrayNotify, Pin(SetTray, TEXT("then")), Donkey);
+    auto* Dirty = Call(Graph, UNetPushModelHelpers::StaticClass(), TEXT("MarkPropertyDirty"), Pin(Notify, TEXT("then")));
+    Wire(Donkey, Dirty, TEXT("Object"));
+    Pin(Dirty, TEXT("PropertyName"))->DefaultValue = TrayState;
+    Call(Graph, AActor::StaticClass(), TEXT("ForceNetUpdate"), Pin(Dirty, TEXT("then")), Donkey);
+}
+
 // Open at the unload target even if the bay's remaining animation is still playing.
-void OpenAtTouchdown(UEdGraph* Graph, UEdGraphPin* Exec, UClass* PodBase, UEdGraphPin* Pod, UEdGraphPin* Molly)
+void OpenAtTouchdown(UEdGraph* Graph, UEdGraphPin* Exec, UClass* PodBase, UEdGraphPin* Pod, UClass* DonkeyClass,
+    UEdGraphPin* Molly)
 {
     auto* Target = Location(Graph, Read(Graph, TEXT("MuleUnloadTransform"), PodBase, Pod));
     auto* Missing = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("Vector_IsNearlyZero"));
@@ -203,11 +235,16 @@ void OpenAtTouchdown(UEdGraph* Graph, UEdGraphPin* Exec, UClass* PodBase, UEdGra
     auto* Bank = Read(Graph, TEXT("ResourceBank"), AMolly::StaticClass(), Molly);
     auto* HasBank = Branch(Graph, Pin(Touchdown, TEXT("then")), Valid(Graph, Bank));
     auto* BankOpen = Branch(Graph, Pin(HasBank, TEXT("then")), Read(Graph, TEXT("OpenForDeposit"), UResourceBank::StaticClass(), Bank));
-    OpenDeposit(Graph, Pin(BankOpen, TEXT("else")), Molly);
+    auto* UpdatedBank = OpenDeposit(Graph, Pin(BankOpen, TEXT("else")), Molly);
+
+    // Re-read the gate after a write so the animation only signals an available interaction.
+    auto* Confirmed = Branch(Graph, Pin(BankOpen, TEXT("then")), Read(Graph, TEXT("OpenForDeposit"), UResourceBank::StaticClass(), Bank));
+    Wire(UpdatedBank, Confirmed, TEXT("execute"));
+    OpenTrays(Graph, Pin(Confirmed, TEXT("then")), DonkeyClass, Molly);
 }
 
 // Watch the stock insertion pod only in a world with an authoritative GameMode.
-UBlueprint* MakeInitializer(UClass* PodBase, UClass* LandingPod)
+UBlueprint* MakeInitializer(UClass* PodBase, UClass* LandingPod, UClass* DonkeyClass)
 {
     auto* Blueprint = MakeBlueprint(AActor::StaticClass(), InitPath);
     Member(Blueprint, StartupMolly, UEdGraphSchema_K2::PC_Object, AMolly::StaticClass());
@@ -254,7 +291,7 @@ UBlueprint* MakeInitializer(UClass* PodBase, UClass* LandingPod)
     auto* Ready = Branch(Graph, Pin(Remember, TEXT("then")), Valid(Graph, InitialMolly));
     Wire(Pin(HasMolly, TEXT("else")), Ready, TEXT("execute"));
     auto* Complete = Branch(Graph, Pin(Ready, TEXT("then")), Read(Graph, TEXT("MuleSequenceComplete"), PodBase, Pod));
-    OpenAtTouchdown(Graph, Pin(Complete, TEXT("else")), PodBase, Pod, InitialMolly);
+    OpenAtTouchdown(Graph, Pin(Complete, TEXT("else")), PodBase, Pod, DonkeyClass, InitialMolly);
 
     // Preserve the post-unload path when the target was unavailable, then retire the watcher.
     auto* Done = OpenDeposit(Graph, Pin(Complete, TEXT("then")), InitialMolly);
@@ -306,7 +343,15 @@ int32 UMollyLandingAuthorCommandlet::Main(const FString& Params)
     Member(Base, TEXT("MuleSequenceComplete"), UEdGraphSchema_K2::PC_Boolean);
     if (!Save(Base)) return 1;
     auto* Landing = MakeBlueprint(Base->GeneratedClass, LandingPodPath);
-    if (!Save(Landing) || !Save(MakeInitializer(Base->GeneratedClass, Landing->GeneratedClass))) return 1;
+    if (!Save(Landing)) return 1;
+
+    auto* Donkey = MakeBlueprint(AMolly::StaticClass(), DonkeyPath);
+    // Keep the editor field unreplicated so K2 does not bake a replication index from the stub.
+    Member(Donkey, TrayState, UEdGraphSchema_K2::PC_Boolean);
+    auto* Notify = FBlueprintEditorUtils::CreateNewGraph(Donkey, FName(TrayNotify), UEdGraph::StaticClass(),
+        UEdGraphSchema_K2::StaticClass());
+    FBlueprintEditorUtils::AddFunctionGraph(Donkey, Notify, true, static_cast<UClass*>(nullptr));
+    if (!Save(Donkey) || !Save(MakeInitializer(Base->GeneratedClass, Landing->GeneratedClass, Donkey->GeneratedClass))) return 1;
 
     UE_LOG(LogTemp, Display, TEXT("MOLLY_LANDING_GENERATED %s"), InitPath);
     return 0;
