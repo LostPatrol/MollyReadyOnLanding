@@ -1,7 +1,7 @@
 <!-- Describe the mod, host installation, and source build. -->
 # Molly Ready on Landing
 
-Lets players deposit into the original Molly as soon as the starting drop pod finishes unloading her in Deep Rock Galactic. The mod uses the stock deposit interaction and team inventory.
+Lets players deposit into the original Molly when she reaches the starting drop pod's unload point in Deep Rock Galactic. The mod uses the stock deposit interaction and team inventory.
 
 Import the release ZIP into a DRG loader that supports local `InitCave` Blueprints, such as MINT. Enable the Pak on the host.
 

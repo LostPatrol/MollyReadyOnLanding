@@ -1,9 +1,10 @@
-// Cook a host-side Blueprint that opens stock Molly's resource bank at unloading completion.
+// Cook a host-side Blueprint that opens stock Molly's resource bank at the unloading target.
 #include "MollyLandingAuthor.h"
 #include "StockMolly.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/AssetRegistryState.h"
+#include "Components/SceneComponent.h"
 #include "EdGraphSchema_K2.h"
 #include "Engine/Blueprint.h"
 #include "HAL/FileManager.h"
@@ -15,6 +16,7 @@
 #include "K2Node_VariableGet.h"
 #include "K2Node_VariableSet.h"
 #include "Kismet/GameplayStatics.h"
+#include "Kismet/KismetMathLibrary.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
@@ -32,8 +34,10 @@ constexpr TCHAR InitPath[] = TEXT("/Game/MollyReadyOnLanding/InitCave");
 // Editor stubs reproduce stock object paths so the graph binds to the game's classes.
 constexpr TCHAR PodBasePath[] = TEXT("/Game/LevelElements/Droppod/BP_DropPod_Base");
 constexpr TCHAR LandingPodPath[] = TEXT("/Game/LevelElements/Droppod/BP_DropPod_Landing");
-// Sample the completed handoff within 50 ms of the next server timer update.
+// Sample Molly's position and the stock handoff state every 50 ms.
 constexpr TCHAR PollSeconds[] = TEXT("0.05");
+// Accept residual interpolation under two Unreal units (centimeters) at the stock target.
+constexpr TCHAR LandingToleranceCm[] = TEXT("2.0");
 // Allow slow starts and retire the watcher in missions without a Molly.
 constexpr TCHAR WatchSeconds[] = TEXT("120.0");
 // Retain the pod's Molly if the stock sequence clears its reference during handoff.
@@ -120,11 +124,11 @@ UBlueprint* MakeBlueprint(UClass* Parent, const TCHAR* Path)
 }
 
 // Declare only fields consumed by the generated graph.
-void Member(UBlueprint* Blueprint, const TCHAR* Name, FName Category, UClass* Class = nullptr)
+void Member(UBlueprint* Blueprint, const TCHAR* Name, FName Category, UObject* Subtype = nullptr)
 {
     FEdGraphPinType Type;
     Type.PinCategory = Category;
-    Type.PinSubCategoryObject = Class;
+    Type.PinSubCategoryObject = Subtype;
     check(FBlueprintEditorUtils::AddMemberVariable(Blueprint, FName(Name), Type));
 }
 
@@ -139,6 +143,67 @@ bool Save(UBlueprint* Blueprint)
     FAssetRegistryModule::AssetCreated(Blueprint);
     const FString Path = FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
     return UPackage::SavePackage(Package, Blueprint, RF_Public | RF_Standalone, *Path);
+}
+
+// Read the translation from stock or component transform pins.
+UEdGraphPin* Location(UEdGraph* Graph, UEdGraphPin* Transform)
+{
+    auto* Break = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("BreakTransform"));
+    Wire(Transform, Break, TEXT("InTransform"));
+    return Pin(Break, TEXT("Location"));
+}
+
+// Compare the robot's origin against the stock target in the same space.
+UEdGraphPin* AtLocation(UEdGraph* Graph, UEdGraphPin* Actual, UEdGraphPin* Target)
+{
+    auto* Distance = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("Vector_Distance"));
+    Wire(Actual, Distance, TEXT("V1"));
+    Wire(Target, Distance, TEXT("V2"));
+    auto* Close = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("LessEqual_FloatFloat"));
+    Wire(Pin(Distance, TEXT("ReturnValue")), Close, TEXT("A"));
+    Pin(Close, TEXT("B"))->DefaultValue = LandingToleranceCm;
+    return Pin(Close, TEXT("ReturnValue"));
+}
+
+// Use the stock gate and request prompt replication to unmodified clients.
+UEdGraphPin* OpenDeposit(UEdGraph* Graph, UEdGraphPin* Exec, UEdGraphPin* Molly)
+{
+    auto* Open = Call(Graph, AMolly::StaticClass(), TEXT("SetOpenForDeposit"), Exec, Molly);
+    Pin(Open, TEXT("Open"))->DefaultValue = TEXT("true");
+    return Pin(Call(Graph, AActor::StaticClass(), TEXT("ForceNetUpdate"), Pin(Open, TEXT("then")), Molly), TEXT("then"));
+}
+
+// Open at the unload target even if the bay's remaining animation is still playing.
+void OpenAtTouchdown(UEdGraph* Graph, UEdGraphPin* Exec, UClass* PodBase, UEdGraphPin* Pod, UEdGraphPin* Molly)
+{
+    auto* Target = Location(Graph, Read(Graph, TEXT("MuleUnloadTransform"), PodBase, Pod));
+    auto* Missing = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("Vector_IsNearlyZero"));
+    Wire(Target, Missing, TEXT("A"));
+    // The uninitialized stock unload transform has zero translation.
+    auto* HasTarget = Branch(Graph, Exec, Pin(Missing, TEXT("ReturnValue")));
+    auto* Root = Pin(Call(Graph, AActor::StaticClass(), TEXT("K2_GetRootComponent"), nullptr, Molly), TEXT("ReturnValue"));
+    auto* HasRoot = Branch(Graph, Pin(HasTarget, TEXT("else")), Valid(Graph, Root));
+
+    // The unload animation writes a relative transform, which is world-space after detach.
+    auto* Relative = Call(Graph, USceneComponent::StaticClass(), TEXT("GetRelativeTransform"), nullptr, Root);
+    auto* RelativeMatch = AtLocation(Graph, Location(Graph, Pin(Relative, TEXT("ReturnValue"))), Target);
+
+    // After detach, compare the same target in pod space against Molly's world position.
+    auto* PodWorld = Call(Graph, AActor::StaticClass(), TEXT("GetTransform"), nullptr, Pod);
+    auto* WorldTarget = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("TransformLocation"));
+    Wire(Pin(PodWorld, TEXT("ReturnValue")), WorldTarget, TEXT("T"));
+    Wire(Target, WorldTarget, TEXT("Location"));
+    auto* WorldPosition = Call(Graph, AActor::StaticClass(), TEXT("K2_GetActorLocation"), nullptr, Molly);
+    auto* Arrived = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("BooleanOR"));
+    Wire(RelativeMatch, Arrived, TEXT("A"));
+    Wire(AtLocation(Graph, Pin(WorldPosition, TEXT("ReturnValue")), Pin(WorldTarget, TEXT("ReturnValue"))), Arrived, TEXT("B"));
+    auto* Touchdown = Branch(Graph, Pin(HasRoot, TEXT("then")), Pin(Arrived, TEXT("ReturnValue")));
+
+    // Stock may reapply its closed state until handoff. Write again only while the bank is closed at the target.
+    auto* Bank = Read(Graph, TEXT("ResourceBank"), AMolly::StaticClass(), Molly);
+    auto* HasBank = Branch(Graph, Pin(Touchdown, TEXT("then")), Valid(Graph, Bank));
+    auto* BankOpen = Branch(Graph, Pin(HasBank, TEXT("then")), Read(Graph, TEXT("OpenForDeposit"), UResourceBank::StaticClass(), Bank));
+    OpenDeposit(Graph, Pin(BankOpen, TEXT("else")), Molly);
 }
 
 // Watch the stock insertion pod only in a world with an authoritative GameMode.
@@ -185,15 +250,15 @@ UBlueprint* MakeInitializer(UClass* PodBase, UClass* LandingPod)
     Wire(Molly, Remember, StartupMolly);
     Wire(Pin(HasMolly, TEXT("then")), Remember, TEXT("execute"));
 
-    // Use the stock unload completion state instead of pod impact or a guessed delay.
-    auto* Landed = Branch(Graph, Pin(Remember, TEXT("then")), Read(Graph, TEXT("MuleSequenceComplete"), PodBase, Pod));
-    Wire(Pin(HasMolly, TEXT("else")), Landed, TEXT("execute"));
     auto* InitialMolly = Read(Graph, StartupMolly);
-    auto* Ready = Branch(Graph, Pin(Landed, TEXT("then")), Valid(Graph, InitialMolly));
-    auto* Open = Call(Graph, AMolly::StaticClass(), TEXT("SetOpenForDeposit"), Pin(Ready, TEXT("then")), InitialMolly);
-    Pin(Open, TEXT("Open"))->DefaultValue = TEXT("true");
-    auto* Flush = Call(Graph, AActor::StaticClass(), TEXT("ForceNetUpdate"), Pin(Open, TEXT("then")), InitialMolly);
-    Call(Graph, AActor::StaticClass(), TEXT("K2_DestroyActor"), Pin(Flush, TEXT("then")));
+    auto* Ready = Branch(Graph, Pin(Remember, TEXT("then")), Valid(Graph, InitialMolly));
+    Wire(Pin(HasMolly, TEXT("else")), Ready, TEXT("execute"));
+    auto* Complete = Branch(Graph, Pin(Ready, TEXT("then")), Read(Graph, TEXT("MuleSequenceComplete"), PodBase, Pod));
+    OpenAtTouchdown(Graph, Pin(Complete, TEXT("else")), PodBase, Pod, InitialMolly);
+
+    // Preserve the post-unload path when the target was unavailable, then retire the watcher.
+    auto* Done = OpenDeposit(Graph, Pin(Complete, TEXT("then")), InitialMolly);
+    Call(Graph, AActor::StaticClass(), TEXT("K2_DestroyActor"), Done);
     return Blueprint;
 }
 
@@ -237,6 +302,7 @@ int32 UMollyLandingAuthorCommandlet::Main(const FString& Params)
 
     auto* Base = MakeBlueprint(AActor::StaticClass(), PodBasePath);
     Member(Base, TEXT("MuleInstance"), UEdGraphSchema_K2::PC_Object, AMULE::StaticClass());
+    Member(Base, TEXT("MuleUnloadTransform"), UEdGraphSchema_K2::PC_Struct, TBaseStructure<FTransform>::Get());
     Member(Base, TEXT("MuleSequenceComplete"), UEdGraphSchema_K2::PC_Boolean);
     if (!Save(Base)) return 1;
     auto* Landing = MakeBlueprint(Base->GeneratedClass, LandingPodPath);
