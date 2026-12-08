@@ -1,0 +1,6 @@
+{
+    "FileVersion": 3,
+    "EngineAssociation": "4.27",
+    "Description": "Editor project for authoring the Molly Ready on Landing Blueprint Pak.",
+    "Modules": [{ "Name": "FSD", "Type": "Runtime", "LoadingPhase": "Default" }]
+}

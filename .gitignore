@@ -1,0 +1,11 @@
+# Keep local build output and development records out of the source release.
+/agent/
+/dist/
+/MEMORY.md
+/engine/FSD/Binaries/
+/engine/FSD/Content/
+/engine/FSD/DerivedDataCache/
+/engine/FSD/Intermediate/
+/engine/FSD/Saved/
+/.vs/
+*.sln
